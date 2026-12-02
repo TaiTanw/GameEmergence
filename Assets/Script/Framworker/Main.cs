@@ -10,6 +10,9 @@ public class Main : MonoBehaviour
 
     public static Main Instance;
 
+    // 直接运行时记录场景路径，同关重开时用它识别自己的配件。
+    internal string StandaloneScenePath { get; set; }
+
 
     private void Awake()
     {

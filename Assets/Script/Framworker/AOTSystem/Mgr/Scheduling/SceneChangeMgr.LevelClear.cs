@@ -11,29 +11,33 @@ public partial class SceneChangeMgr
     {
         SceneLevelSetup setup = SceneLevelSetup.Current;
         // 安全：同一次只能有一个终结结果，精神体和旧控制对象不能受理。
-        if (loading || refreshing || clearingLevel || escapeHandoff || GameMenuOpen || StoryActive
+        if (loading || refreshing || clearingLevel || escapeHandoff || GameMenuOpen
             || actor == null || actor != body || actor != InputControlMgr.Instance.Player
             || actor.Identity != PlayerIdentity.Body || actor.IsLevelClearing || actor.PendingDeath.HasValue
             || setup == null || levelRules == null || levelRules.DeathPending) return false;
         // 阶段资格仍按教学或正式逃生，不另建一份阶段开关。
         if (!setup.Teaching && levelRules.Stage != PlayerGameplayStage.Escape) return false;
-        LevelOrderFile order = DataAndInitMgr.Instance.LoadLevelOrder();
-        int next = DataAndInitMgr.Instance.LoadLevelIndex() + 1;
+        bool standalone = StandaloneScenePath != null;
+        LevelOrderFile order = standalone ? null : DataAndInitMgr.Instance.LoadLevelOrder();
+        int next = standalone ? -1 : DataAndInitMgr.Instance.LoadLevelIndex() + 1;
         string endingTarget = null;
         // 下一关和动画都先核对，失败时保留可操作的角色与未领取道具。
-        if (order.scenes == null || next < 0) return false;
-        if (next >= order.scenes.Length)
+        if (order != null)
         {
-            if (order.endings == null || order.endings.Length == 0)
-            { ShowGameplayMessage("已经是顺序中的最后一关。"); return false; }
-            if (!DataAndInitMgr.Instance.TryPreviewEnding(source != null ? source.EndingContribution : Vector2.zero,
-                out endingTarget, out string selectionError))
-            { ShowGameplayMessage(selectionError); return false; }
-            if (!ValidateEndingTarget(endingTarget, out string targetError))
-            { ShowGameplayMessage(targetError); return false; }
+            if (order.scenes == null || next < 0) return false;
+            if (next >= order.scenes.Length)
+            {
+                if (order.endings == null || order.endings.Length == 0)
+                { ShowGameplayMessage("已经是顺序中的最后一关。"); return false; }
+                if (!DataAndInitMgr.Instance.TryPreviewEnding(source != null ? source.EndingContribution : Vector2.zero,
+                    out endingTarget, out string selectionError))
+                { ShowGameplayMessage(selectionError); return false; }
+                if (!ValidateEndingTarget(endingTarget, out string targetError))
+                { ShowGameplayMessage(targetError); return false; }
+            }
+            else if (string.IsNullOrWhiteSpace(order.scenes[next]) || !Application.CanStreamedLevelBeLoaded(order.scenes[next]))
+            { Debug.LogError($"关卡不能加载：{order.scenes[next]}，请核对顺序及构建设置。"); return false; }
         }
-        else if (string.IsNullOrWhiteSpace(order.scenes[next]) || !Application.CanStreamedLevelBeLoaded(order.scenes[next]))
-        { Debug.LogError($"关卡不能加载：{order.scenes[next]}，请核对顺序及构建设置。"); return false; }
         if (actor.Presentation == null) { Debug.LogError("实体缺少共用动画表现组件。", actor); return false; }
         DataAndInitMgr data = DataAndInitMgr.Instance;
         Vector3 vectorBeforeClear = data.CurrentLevelEndingVector;
@@ -66,11 +70,14 @@ public partial class SceneChangeMgr
                 if (status == PresentationLayer.LevelClearPlaybackStatus.Invalid) yield break;
                 if (status == PresentationLayer.LevelClearPlaybackStatus.Completed)
                 {
-                    string storyNode = NarrativeFlow.ClearNode(UnityEngine.SceneManagement.SceneManager.GetActiveScene().name);
-                    if (storyNode != null)
+                    // 单关完成后留在本场，归还角色控制权。
+                    if (order == null)
                     {
-                        yield return NarrativeFlow.Instance.Play(storyNode);
-                        if (serial != loadSerial || !clearingLevel || actor == null) yield break;
+                        CancelLevelClear();
+                        actor.ApplyCapabilities(permissionsBeforeClear);
+                        InputControlMgr.Instance.InputOpenOrClose(inputBeforeClear);
+                        ShowGameplayMessage("本关已完成。");
+                        yield break;
                     }
                     // 最后关只保留完整前段，随后角色也被全屏黑幕覆盖，不启动前景加载循环。
                     if (endingTarget != null) EnterEnding(endingTarget, next - 1, false);

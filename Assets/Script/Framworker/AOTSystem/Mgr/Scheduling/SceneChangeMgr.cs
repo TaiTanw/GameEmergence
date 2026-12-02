@@ -14,8 +14,8 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
     Player spirit;
     PlayerLifecycleRules levelRules;
     readonly PlayerEffectLedger effects = new PlayerEffectLedger();
+    string StandaloneScenePath => Main.Instance != null ? Main.Instance.StandaloneScenePath : null;
     bool refreshing;
-    bool narrativeRetry;
     public bool IsFailureRecovering => refreshing;
     bool loading;
     public bool IsLoading => loading;
@@ -38,7 +38,6 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
     /// <summary>人工阅读：固定 ESC → 本关菜单 → 原世界暂停入口；关闭后按当前模式恢复，不重置现场。</summary>
     public bool ToggleGameMenu()
     {
-        if (NarrativeFlow.BlocksMenu) return false;
         if (GameMenuOpen)
         {
             // 指南先返回菜单首页，保留原时间、世界许可和输入暂停。
@@ -86,7 +85,6 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
     /// <summary>场景模式请求与区域规则调用同一入口；当前控制对象不变，失败留在原模式。</summary>
     public bool SetSimulation(bool simulation, PlayerFormChangeReason reason = PlayerFormChangeReason.Manual)
     {
-        if (StoryActive) return false;
         if (loading || refreshing || levelRules == null || spirit == null) return false;
         return spirit.RequestSpiritForm(!simulation, reason);
     }
@@ -113,9 +111,6 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
         InputControlMgr.Instance.BindPlayer(null);
         ResetEscapePreparation();
         ListEscapeCostOffers();
-        if (UnityEngine.SceneManagement.SceneManager.GetActiveScene().name == "L02_SequentialGates"
-            && !DataAndInitMgr.Instance.HasSeenNarrative("B02") && !DataAndInitMgr.Instance.HasSeenNarrative("B03"))
-            MonoPublicMgr.Instance.StartCoroutine(NarrativeFlow.Instance.Play(levelRules.Cognition.IsExhausted ? "B03" : "B02"));
         return true;
     }
 
@@ -201,8 +196,6 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
         refreshing = false;
         Time.timeScale = GameMenuOpen ? 0f : 1f;
         InputControlMgr.Instance.InputOpenOrClose(true);
-        NarrativeFlow.Existing?.ResetObservations();
-        yield return NarrativeFlow.Instance.Play("R00");
     }
 
     IEnumerator FadeFailure(FailureRecoveryPanel panel, float from, float to, int serial)
@@ -248,9 +241,9 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
         if (loading || refreshing || deadPlayer != body || SceneLevelSetup.Current == null || !SceneLevelSetup.Current.Teaching)
             return false;
         effects.ResetCurrentLevel();
-        narrativeRetry = true;
         DataAndInitMgr.Instance.DiscardCurrentLevelEndingVector();
-        EnterLevel(LevelStageMgr.Instance.LevelIndex, DataAndInitMgr.Instance.LoadLevelOrder());
+        if (StandaloneScenePath != null) LoadLevel(-1, StandaloneScenePath);
+        else EnterLevel(LevelStageMgr.Instance.LevelIndex, DataAndInitMgr.Instance.LoadLevelOrder());
         // 异步重开尚未安置完成时不报告死亡已处理；新关组装会显式恢复死亡周期。
         return false;
     }
@@ -332,7 +325,7 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
     /// <summary>按已保存的关序号进入。没有存档时是第一关。</summary>
     public void EnterSavedLevel()
     {
-        if (loading) return;
+        if (loading || StandaloneScenePath != null) return;
         MenuMessage = null;
         if (!EnsureUpgradeCatalog()) return;
         LevelOrderFile order = DataAndInitMgr.Instance.LoadLevelOrder();
@@ -348,15 +341,30 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
     /// <summary>进入顺序中的下一关。最后一关不再往后。</summary>
     public void EnterNextLevel()
     {
+        if (StandaloneScenePath != null) return;
         LevelOrderFile order = DataAndInitMgr.Instance.LoadLevelOrder();
         EnterLevel(DataAndInitMgr.Instance.LoadLevelIndex() + 1, order, true);
+    }
+
+    /// <summary>直接安置已打开的关卡。关序号 -1 表示本次运行没有正式关序。</summary>
+    internal bool EnterStandaloneLevel()
+    {
+        if (loading || !EnsureUpgradeCatalog()) return false;
+
+        effects.ResetAll();
+        DataAndInitMgr.Instance.DiscardCurrentLevelEndingVector();
+        loading = true;
+        enterFromMenu = true;
+        Time.timeScale = 0f;
+        int serial = ++loadSerial;
+        PlaceBody(-1, serial, placed => FinishEnter(-1, serial, placed, false));
+        return true;
     }
 
     /// <summary>还在关卡里就结束本局并载回开始场景。人已经在菜单时返回 false，让界面自己退一层。</summary>
     public bool ReturnToMenu()
     {
-        narrativeRetry = false;
-        NarrativeFlow.Existing?.Cancel();
+        if (Main.Instance != null) Main.Instance.StandaloneScenePath = null;
         CancelLevelClear();
         CloseGameMenu();
         ReleaseEnding();
@@ -427,25 +435,27 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
             Debug.LogError("关卡顺序还没生成，不能进入场景。");
             return;
         }
-        // 安全：上一轮场景还没安置完时不开始下一次。
-        if (loading)
-        {
-            Debug.Log("场景正在加载。");
-            return;
-        }
         if (index < 0 || index >= order.scenes.Length)
         {
             Debug.Log("已经是顺序中的最后一关。");
             return;
         }
-        // 安全：失效的顺序文件不能关闭输入后再把加载流程卡住。
-        if (string.IsNullOrWhiteSpace(order.scenes[index])
-            || !Application.CanStreamedLevelBeLoaded(order.scenes[index]))
+        LoadLevel(index, order.scenes[index], confirmPrevious, keepLevelClearPlayback);
+    }
+
+    void LoadLevel(int index, string sceneName, bool confirmPrevious = false, bool keepLevelClearPlayback = false)
+    {
+        if (loading)
         {
-            Debug.LogError($"关卡不能加载：{order.scenes[index]}，请重新生成关卡顺序并核对构建设置。");
+            Debug.Log("场景正在加载。");
             return;
         }
-        NarrativeFlow.Existing?.Cancel();
+        // 安全：核对场景后再关闭输入。
+        if (string.IsNullOrWhiteSpace(sceneName) || !Application.CanStreamedLevelBeLoaded(sceneName))
+        {
+            Debug.LogError($"关卡不能加载：{sceneName}，请核对构建设置。");
+            return;
+        }
         // 通关完成才能把同次循环带入加载；其它换关主动作废旧等待。
         if (keepLevelClearPlayback) clearingLevel = false;
         else CancelLevelClear();
@@ -474,11 +484,11 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
         {
             if (serial != loadSerial || panel == null) return;
             panel.SetPixelationEnabled(!enterFromMenu);
-            MonoPublicMgr.Instance.StartCoroutine(DarkenThenLoad(panel, index, order, confirmPrevious, serial));
+            MonoPublicMgr.Instance.StartCoroutine(DarkenThenLoad(panel, index, sceneName, confirmPrevious, serial));
         });
     }
 
-    IEnumerator DarkenThenLoad(LoadingPanel panel, int index, LevelOrderFile order, bool confirmPrevious, int serial)
+    IEnumerator DarkenThenLoad(LoadingPanel panel, int index, string sceneName, bool confirmPrevious, int serial)
     {
         yield return FadeTransition(panel, 0f, 1f, serial);
         if (serial != loadSerial) yield break;
@@ -498,7 +508,7 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
         if (spirit != null) spirit.ApplyCapabilities(PlayerCapabilityPermissions.Standby);
         DestroyActor(ref spirit);
         // 实际逻辑：全暗后才卸载旧关，新关物体在安置前保持暂停。
-        LoadSceneAsync(order.scenes[index], () =>
+        LoadSceneAsync(sceneName, () =>
         {
             if (serial != loadSerial) return;
             PlaceBody(index, serial, placed => FinishEnter(index, serial, placed, confirmPrevious));
@@ -548,13 +558,9 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
             InputControlMgr.Instance.BeginTransitionView(body.transform, true);
         }
         else InputControlMgr.Instance.SnapCameraToPlayer();
-        int[] previousLevels = effects.CaptureConfirmedUpgradeLevels();
-        PlayerEffectRecord[] previousEffects = effects.CaptureConfirmedEffects();
-        if (confirmPrevious) effects.CommitLevel();
-        if (!DataAndInitMgr.Instance.SavePlayerProgress(index, effects))
+        // 只有正式进关才确认永久效果和关序。
+        if (StandaloneScenePath == null && !SaveEnteredLevel(index, confirmPrevious))
         {
-            // 写盘失败不留下内存已确认／磁盘未确认的两套进度。
-            effects.RestoreConfirmed(previousLevels, previousEffects);
             Debug.LogError("关序及永久升级保存失败，返回菜单并保留此前进度。");
             ReturnToMenu();
             return;
@@ -566,6 +572,18 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
             if (serial != loadSerial) return;
             MonoPublicMgr.Instance.StartCoroutine(BrightenThenPlay(panel, serial));
         });
+    }
+
+    bool SaveEnteredLevel(int index, bool confirmPrevious)
+    {
+        int[] previousLevels = effects.CaptureConfirmedUpgradeLevels();
+        PlayerEffectRecord[] previousEffects = effects.CaptureConfirmedEffects();
+        if (confirmPrevious) effects.CommitLevel();
+        if (DataAndInitMgr.Instance.SavePlayerProgress(index, effects)) return true;
+
+        // 写盘失败时撤销本次确认。
+        effects.RestoreConfirmed(previousLevels, previousEffects);
+        return false;
     }
 
     IEnumerator BrightenThenPlay(LoadingPanel panel, int serial)
@@ -601,15 +619,9 @@ public partial class SceneChangeMgr : BaseMgr<SceneChangeMgr>, IPlayerRunRefresh
         loading = false;
         UIMgr.Instance.HideOneUI<LoadingPanel>();
         InputControlMgr.Instance.InputOpenOrClose(true);
-        yield return NarrativeFlow.Instance.EnterScene();
-        if (serial == loadSerial && narrativeRetry)
-        {
-            narrativeRetry = false;
-            yield return NarrativeFlow.Instance.Play("R00");
-        }
     }
 
-    /// <summary>人工阅读入口：场景配置 → 留下的实体 → 本关精神体 → 唯一输入目标；成功后才确认效果并保存进度。</summary>
+    /// <summary>按关卡配置安置本体和精神体，再把输入交给当前控制对象。</summary>
     void PlaceBody(int index, int serial, UnityAction<bool> done)
     {
         SceneLevelSetup setup = SceneLevelSetup.Current;
